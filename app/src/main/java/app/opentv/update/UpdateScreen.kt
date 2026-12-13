@@ -118,7 +118,7 @@ class UpdateViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = UpdateHub.state
     val state = _state.asStateFlow()
 
-    init { checkThrottled() }
+    // Automatic update checks against upstream OpenTV GitHub releases are disabled.
 
     /**
      * Hits the network at most once every [CHECK_INTERVAL_MS]. The guide already re-syncs on
