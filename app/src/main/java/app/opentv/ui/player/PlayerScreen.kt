@@ -44,20 +44,24 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Subtitles
@@ -98,6 +102,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -380,20 +385,41 @@ fun PlayerScreen(
      * the last channel at launch). Null unless the user asked for Live TV to open on Favourites and
      * [channel] is one of them: zapping needs the channel on screen to be in its own list.
      */
+    val favouriteChannels by graph.catalogRepository.observeFavouriteChannels()
+        .collectAsState(initial = emptyList())
+
+    // Always prefer Favourites for PlaybackQueue (zapping and quick channel list) whenever
+    // at least 1 favourite exists; fall back to the full list when no favourites are saved yet.
+    LaunchedEffect(favouriteChannels) {
+        if (favouriteChannels.isNotEmpty()) {
+            val rawNames = (settings.playlistMode.value == AppSettings.PlaylistMode.ORIGINAL)
+            val favItems = favouriteChannels.map {
+                PlaybackQueue.Item(it.id, it.shownName(rawNames), it.logoUrl, it.number)
+            }
+            queue = favItems
+            PlaybackQueue.items = favItems
+        }
+    }
+
     suspend fun startupFavourites(channel: Channel): List<Channel>? {
-        if (!settings.startOnFavourites.value) return null
-        val off = settings.offCategories.value
         val favourites = graph.catalogRepository.observeFavouriteChannels().firstOrNull().orEmpty()
-            .filter { AppSettings.categoryKey(it.sourceId, it.categoryId) !in off }
-        return favourites.takeIf { list -> list.any { it.id == channel.id } }
+        return favourites.takeIf { it.isNotEmpty() }
     }
 
     fun zapBy(delta: Int) {
         if (queue.isEmpty()) return
         val cur = findCurrentIndex()
         if (cur < 0) {
-            // Channel not in current queue (e.g. queue was for another category or empty).
-            // Fetch playlist channels from DB rather than arbitrarily jumping to 0.
+            // If favourites are active and the user was viewing a non-favourite channel,
+            // step straight into the favourites queue instead of reloading all channels.
+            if (favouriteChannels.isNotEmpty()) {
+                val targetIndex = if (delta >= 0) 0 else queue.lastIndex
+                val target = queue[targetIndex]
+                showBanner(target.id)
+                playChannelId(target.id, debounce = true)
+                return
+            }
+            // No favourites yet: reload full channel list from DB.
             scope.launch {
                 val targetId = queueId ?: currentId ?: channelId ?: return@launch
                 val channel = graph.catalogRepository.channel(targetId) ?: return@launch
@@ -410,12 +436,10 @@ fun PlayerScreen(
                     }
                     queue = newItems
                     PlaybackQueue.items = newItems
-                    val newCur = newItems.indexOfFirst { it.id == channel.id }
-                    if (newCur >= 0) {
-                        val next = (newCur + delta).mod(newItems.size)
-                        showBanner(newItems[next].id)
-                        playChannelId(newItems[next].id, debounce = true)
-                    }
+                    val newCur = newItems.indexOfFirst { it.id == channel.id }.coerceAtLeast(0)
+                    val next = (newCur + delta).mod(newItems.size)
+                    showBanner(newItems[next].id)
+                    playChannelId(newItems[next].id, debounce = true)
                 }
             }
             return
@@ -1093,71 +1117,94 @@ fun PlayerScreen(
             }
         }
 
-        // Hidden options menu (long-press OK or Menu key) so grandmother never opens menus by accident.
+        // Hidden options menu (long-press OK or Menu key) with modern TV glass styling.
         AnimatedVisibility(
             visible = advancedMenuVisible && !inPip,
             enter = fadeIn(),
             exit = fadeOut(),
-            modifier = Modifier.align(Alignment.Center),
+            modifier = Modifier.fillMaxSize(),
         ) {
             val menuFocus = remember { FocusRequester() }
             LaunchedEffect(Unit) {
                 delay(40)
                 runCatching { menuFocus.requestFocus() }
             }
-            Column(
+            Box(
                 Modifier
-                    .widthIn(min = 320.dp, max = 420.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color.Black.copy(alpha = 0.92f))
-                    .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(16.dp))
-                    .padding(24.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.56f)),
+                contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = "Opciones",
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = Color.White,
-                )
-                Spacer(Modifier.height(4.dp))
-                AdvancedMenuOption(
-                    label = "Lista de canales",
-                    focusRequester = menuFocus,
-                    onClick = {
-                        advancedMenuVisible = false
-                        if (queue.isNotEmpty()) channelListVisible = true
-                    },
-                )
-                AdvancedMenuOption(
-                    label = "Guía y Favoritos",
-                    onClick = {
-                        advancedMenuVisible = false
-                        liveSession.prepareHandoff(LivePlaybackSession.Surface.GUIDE)
-                        onBack()
-                    },
-                )
-                AdvancedMenuOption(
-                    label = "Ajustes",
-                    onClick = {
-                        advancedMenuVisible = false
-                        onOpenSettings()
-                    },
-                )
-                AdvancedMenuOption(
-                    label = "Controles del reproductor",
-                    onClick = {
-                        advancedMenuVisible = false
-                        reveal()
-                    },
-                )
-                AdvancedMenuOption(
-                    label = "Cerrar",
-                    onClick = { advancedMenuVisible = false },
-                )
+                Column(
+                    Modifier
+                        .widthIn(min = 380.dp, max = 460.dp)
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    Color(0xEB161B26),
+                                    Color(0xF20C1018),
+                                ),
+                            ),
+                        )
+                        .border(1.5.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(24.dp))
+                        .padding(horizontal = 26.dp, vertical = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "Opciones",
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                        )
+                        Text(
+                            text = "Usa las flechas y OK para seleccionar",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.62f),
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    AdvancedMenuOption(
+                        icon = Icons.Filled.Star,
+                        iconAccent = Color(0xFFFFC107),
+                        label = "Mis Canales (Favoritos)",
+                        focusRequester = menuFocus,
+                        onClick = {
+                            advancedMenuVisible = false
+                            if (queue.isNotEmpty()) channelListVisible = true
+                        },
+                    )
+                    AdvancedMenuOption(
+                        icon = Icons.Filled.LiveTv,
+                        iconAccent = MaterialTheme.colorScheme.primary,
+                        label = "Administrar Favoritos (Todos los canales)",
+                        onClick = {
+                            advancedMenuVisible = false
+                            liveSession.prepareHandoff(LivePlaybackSession.Surface.GUIDE)
+                            onBack()
+                        },
+                    )
+                    AdvancedMenuOption(
+                        icon = Icons.Filled.Settings,
+                        iconAccent = Color(0xFF90CAF9),
+                        label = "Ajustes",
+                        onClick = {
+                            advancedMenuVisible = false
+                            onOpenSettings()
+                        },
+                    )
+                    AdvancedMenuOption(
+                        icon = Icons.Filled.Close,
+                        iconAccent = Color.White.copy(alpha = 0.8f),
+                        label = "Cerrar",
+                        onClick = { advancedMenuVisible = false },
+                    )
+                }
             }
         }
 
-        // Left-side transparent channel list — opened from the hidden options menu.
+        // Left-side transparent channel list — shows Favourites by default when any exist.
         AnimatedVisibility(
             visible = channelListVisible && !inPip,
             enter = fadeIn(),
@@ -1171,13 +1218,15 @@ fun PlayerScreen(
                 Modifier
                     .fillMaxHeight()
                     .width(380.dp)
-                    .background(Color.Black.copy(alpha = 0.72f))
+                    .background(Color.Black.copy(alpha = 0.80f))
                     .padding(vertical = 16.dp),
             ) {
                 Text(
-                    stringResource(R.string.common_channels),
+                    if (favouriteChannels.isNotEmpty()) "Mis Canales (Favoritos)"
+                    else stringResource(R.string.common_channels),
                     style = MaterialTheme.typography.titleMedium,
-                    color = Color.White.copy(alpha = 0.7f),
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White.copy(alpha = 0.85f),
                     modifier = Modifier.padding(horizontal = 16.dp),
                 )
                 Spacer(Modifier.height(8.dp))
@@ -1529,26 +1578,57 @@ private fun isSelectKey(key: Key): Boolean =
 
 @Composable
 private fun AdvancedMenuOption(
+    icon: ImageVector,
+    iconAccent: Color,
     label: String,
     focusRequester: FocusRequester? = null,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    Box(
+    val shape = RoundedCornerShape(14.dp)
+    val containerColor = if (focused) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.08f)
+    val borderColor = if (focused) Color.White.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.09f)
+    val borderWidth = if (focused) 2.dp else 1.dp
+    val contentColor = if (focused) MaterialTheme.colorScheme.onPrimary else Color.White
+
+    Row(
         Modifier
             .fillMaxWidth()
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (focused) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.10f))
+            .clip(shape)
+            .background(containerColor)
+            .border(borderWidth, borderColor, shape)
             .onFocusChanged { focused = it.isFocused }
             .focusable()
             .clickable(onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 14.dp),
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
+        Box(
+            Modifier
+                .size(38.dp)
+                .clip(CircleShape)
+                .background(
+                    if (focused) Color.White.copy(alpha = 0.22f)
+                    else iconAccent.copy(alpha = 0.16f),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (focused) contentColor else iconAccent,
+                modifier = Modifier.size(22.dp),
+            )
+        }
+        Spacer(Modifier.width(14.dp))
         Text(
             text = label,
             style = MaterialTheme.typography.titleMedium,
-            color = if (focused) MaterialTheme.colorScheme.onPrimary else Color.White,
+            fontWeight = if (focused) FontWeight.Bold else FontWeight.Medium,
+            color = contentColor,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

@@ -296,21 +296,23 @@ private fun OpenTvApp(isTelevision: Boolean) {
     // worst possible first impression.
     val start = if (sourcesUi.sources.isEmpty()) Routes.ADD_SOURCE else Routes.HOME
 
-    // Instant TV Mode: on launch, tune directly into full-screen playback of the last watched
-    // channel (or the very first channel in the list on first run), without making the user
-    // navigate home screens or category menus.
+    // Instant TV Mode: on launch, tune directly into full-screen playback.
+    // When the user has at least 1 favourite channel, PlaybackQueue uses exclusively Favourites
+    // (in their saved order); otherwise it falls back to the full channel list.
     val bootContext = androidx.compose.ui.platform.LocalContext.current
     val bootGraph = remember { ServiceLocator.get(bootContext) }
     val bootSettings = remember { bootGraph.settings }
     var instantTvLaunched by remember { mutableStateOf(false) }
     LaunchedEffect(start, sourcesUi.sources) {
         if (instantTvLaunched || start != Routes.HOME || sourcesUi.sources.isEmpty()) return@LaunchedEffect
-        val channels = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            bootGraph.catalogRepository.observeChannels(null).first { it.isNotEmpty() }
+        val activeChannels = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val all = bootGraph.catalogRepository.observeChannels(null).first { it.isNotEmpty() }
+            val favs = bootGraph.catalogRepository.observeFavouriteChannels().first()
+            if (favs.isNotEmpty()) favs else all
         }
         if (instantTvLaunched) return@LaunchedEffect
         val rawNames = bootSettings.playlistMode.value == AppSettings.PlaylistMode.ORIGINAL
-        app.opentv.player.PlaybackQueue.items = channels.map { ch ->
+        app.opentv.player.PlaybackQueue.items = activeChannels.map { ch ->
             app.opentv.player.PlaybackQueue.Item(
                 id = ch.id,
                 name = ch.shownName(rawNames),
@@ -319,10 +321,10 @@ private fun OpenTvApp(isTelevision: Boolean) {
             )
         }
         val savedId = bootSettings.lastChannelId
-        val targetId = if (savedId != 0L && channels.any { it.id == savedId }) {
+        val targetId = if (savedId != 0L && activeChannels.any { it.id == savedId }) {
             savedId
         } else {
-            channels.first().id
+            activeChannels.first().id
         }
         if (bootSettings.resumeOnNextLaunch) bootSettings.resumeOnNextLaunch = false
         instantTvLaunched = true
