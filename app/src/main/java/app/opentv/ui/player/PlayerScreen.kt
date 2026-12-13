@@ -225,8 +225,14 @@ fun PlayerScreen(
 
     var controlsVisible by remember { mutableStateOf(false) }
     var advancedMenuVisible by remember { mutableStateOf(false) }
+    var manageFavouritesVisible by remember { mutableStateOf(false) }
     var okLongPressJob by remember { mutableStateOf<Job?>(null) }
     var okLongPressTriggered by remember { mutableStateOf(false) }
+    var consumeNextCenterKeyUp by remember { mutableStateOf(false) }
+    var advancedMenuOpenedAtMillis by remember { mutableLongStateOf(0L) }
+    fun canClickAdvancedMenu(): Boolean =
+        !consumeNextCenterKeyUp &&
+            (System.currentTimeMillis() - advancedMenuOpenedAtMillis) >= MENU_CLICK_COOLDOWN_MILLIS
 
     // ---- Channel banner ----------------------------------------------------------------
     // The channel the banner is describing, and the guide data for it. [bannerChannelId] is set
@@ -387,17 +393,20 @@ fun PlayerScreen(
      */
     val favouriteChannels by graph.catalogRepository.observeFavouriteChannels()
         .collectAsState(initial = emptyList())
+    val allChannels by graph.catalogRepository.observeChannels(null)
+        .collectAsState(initial = emptyList())
 
     // Always prefer Favourites for PlaybackQueue (zapping and quick channel list) whenever
     // at least 1 favourite exists; fall back to the full list when no favourites are saved yet.
-    LaunchedEffect(favouriteChannels) {
-        if (favouriteChannels.isNotEmpty()) {
+    LaunchedEffect(favouriteChannels, allChannels) {
+        val activeSource = if (favouriteChannels.isNotEmpty()) favouriteChannels else allChannels
+        if (activeSource.isNotEmpty()) {
             val rawNames = (settings.playlistMode.value == AppSettings.PlaylistMode.ORIGINAL)
-            val favItems = favouriteChannels.map {
+            val updatedItems = activeSource.map {
                 PlaybackQueue.Item(it.id, it.shownName(rawNames), it.logoUrl, it.number)
             }
-            queue = favItems
-            PlaybackQueue.items = favItems
+            queue = updatedItems
+            PlaybackQueue.items = updatedItems
         }
     }
 
@@ -670,6 +679,19 @@ fun PlayerScreen(
     // rather than reloading it.
     fun handleBack() {
         when {
+            manageFavouritesVisible -> {
+                manageFavouritesVisible = false
+                // Immediately refresh PlaybackQueue with the newly selected favourites (or all channels if empty).
+                val activeSource = if (favouriteChannels.isNotEmpty()) favouriteChannels else allChannels
+                if (activeSource.isNotEmpty()) {
+                    val rawNames = (settings.playlistMode.value == AppSettings.PlaylistMode.ORIGINAL)
+                    val updatedItems = activeSource.map {
+                        PlaybackQueue.Item(it.id, it.shownName(rawNames), it.logoUrl, it.number)
+                    }
+                    queue = updatedItems
+                    PlaybackQueue.items = updatedItems
+                }
+            }
             advancedMenuVisible -> advancedMenuVisible = false
             channelListVisible -> channelListVisible = false
             panel != Panel.NONE -> panel = Panel.NONE
@@ -705,11 +727,11 @@ fun PlayerScreen(
     LaunchedEffect(Unit) {
         runCatching { rootFocus.requestFocus() }
     }
-    LaunchedEffect(channelListVisible, advancedMenuVisible) {
+    LaunchedEffect(channelListVisible, advancedMenuVisible, manageFavouritesVisible) {
         if (channelListVisible) {
             delay(40)
             runCatching { listFocus.requestFocus() }
-        } else if (!controlsVisible && !advancedMenuVisible) {
+        } else if (!controlsVisible && !advancedMenuVisible && !manageFavouritesVisible) {
             runCatching { rootFocus.requestFocus() }
         }
     }
@@ -725,11 +747,21 @@ fun PlayerScreen(
                     if (event.type == KeyEventType.KeyUp) handleBack()
                     return@onPreviewKeyEvent true
                 }
+                // Consume the trailing KeyDown repeats and KeyUp of the long-press OK that just
+                // opened the Options menu, preventing a ghost click on the first focused button.
+                if (isSelectKey(event.key) && consumeNextCenterKeyUp) {
+                    if (event.type == KeyEventType.KeyUp) {
+                        consumeNextCenterKeyUp = false
+                        okLongPressTriggered = false
+                    }
+                    return@onPreviewKeyEvent true
+                }
                 // Hidden menu shortcut: long-press OK (held >= 700ms) when watching live TV
                 // without any overlay open. Short press simply flashes the 3-second channel banner.
                 if (
                     isSelectKey(event.key) &&
                     !advancedMenuVisible &&
+                    !manageFavouritesVisible &&
                     !channelListVisible &&
                     panel == Panel.NONE &&
                     !controlsVisible
@@ -742,6 +774,8 @@ fun PlayerScreen(
                                 okLongPressJob = scope.launch {
                                     delay(OK_LONG_PRESS_MILLIS)
                                     okLongPressTriggered = true
+                                    consumeNextCenterKeyUp = true
+                                    advancedMenuOpenedAtMillis = System.currentTimeMillis()
                                     bannerVisible = false
                                     controlsVisible = false
                                     advancedMenuVisible = true
@@ -769,14 +803,16 @@ fun PlayerScreen(
                 val digit = keyToDigit(event.key)
                 when {
                     // Typing a channel number jumps to it directly.
-                    digit != null -> {
+                    digit != null && !manageFavouritesVisible && !advancedMenuVisible -> {
                         numberEntry = (numberEntry + digit).take(4)
                         interaction++; true
                     }
-                    // Menu key opens/closes the hidden options menu (channel list, guide, settings).
+                    // Menu key opens/closes the hidden options menu (channel list, favourites, settings).
                     event.key == Key.Menu -> {
+                        manageFavouritesVisible = false
                         advancedMenuVisible = !advancedMenuVisible
                         if (advancedMenuVisible) {
+                            advancedMenuOpenedAtMillis = System.currentTimeMillis()
                             bannerVisible = false
                             controlsVisible = false
                         }
@@ -791,19 +827,20 @@ fun PlayerScreen(
                         }
                         true
                     }
-                    // Dedicated remote channel keys (CH+, CH-, PageUp, PageDown) always change channels.
-                    event.key == Key.ChannelUp || event.key == Key.PageUp -> {
+                    // Dedicated remote channel keys (CH+, CH-, PageUp, PageDown) always change channels
+                    // unless the user is busy picking favourites.
+                    !manageFavouritesVisible && (event.key == Key.ChannelUp || event.key == Key.PageUp) -> {
                         advancedMenuVisible = false
                         zapChannel(up = true)
                         true
                     }
-                    event.key == Key.ChannelDown || event.key == Key.PageDown -> {
+                    !manageFavouritesVisible && (event.key == Key.ChannelDown || event.key == Key.PageDown) -> {
                         advancedMenuVisible = false
                         zapChannel(up = false)
                         true
                     }
-                    // Hidden menu, picker, or channel list owns the d-pad while open.
-                    advancedMenuVisible || channelListVisible || panel != Panel.NONE -> {
+                    // Hidden menu, favourites manager, picker, or channel list owns the d-pad while open.
+                    advancedMenuVisible || manageFavouritesVisible || channelListVisible || panel != Panel.NONE -> {
                         interaction++
                         false
                     }
@@ -827,7 +864,10 @@ fun PlayerScreen(
                     onTap = {
                         if (controlsVisible) controlsVisible = false else showBanner(currentId)
                     },
-                    onLongPress = { advancedMenuVisible = true },
+                    onLongPress = {
+                        advancedMenuOpenedAtMillis = System.currentTimeMillis()
+                        advancedMenuVisible = true
+                    },
                 )
             },
     ) {
@@ -1171,6 +1211,7 @@ fun PlayerScreen(
                         label = "Mis Canales (Favoritos)",
                         focusRequester = menuFocus,
                         onClick = {
+                            if (!canClickAdvancedMenu()) return@AdvancedMenuOption
                             advancedMenuVisible = false
                             if (queue.isNotEmpty()) channelListVisible = true
                         },
@@ -1180,9 +1221,9 @@ fun PlayerScreen(
                         iconAccent = MaterialTheme.colorScheme.primary,
                         label = "Administrar Favoritos (Todos los canales)",
                         onClick = {
+                            if (!canClickAdvancedMenu()) return@AdvancedMenuOption
                             advancedMenuVisible = false
-                            liveSession.prepareHandoff(LivePlaybackSession.Surface.GUIDE)
-                            onBack()
+                            manageFavouritesVisible = true
                         },
                     )
                     AdvancedMenuOption(
@@ -1190,6 +1231,7 @@ fun PlayerScreen(
                         iconAccent = Color(0xFF90CAF9),
                         label = "Ajustes",
                         onClick = {
+                            if (!canClickAdvancedMenu()) return@AdvancedMenuOption
                             advancedMenuVisible = false
                             onOpenSettings()
                         },
@@ -1198,8 +1240,112 @@ fun PlayerScreen(
                         icon = Icons.Filled.Close,
                         iconAccent = Color.White.copy(alpha = 0.8f),
                         label = "Cerrar",
-                        onClick = { advancedMenuVisible = false },
+                        onClick = {
+                            if (!canClickAdvancedMenu()) return@AdvancedMenuOption
+                            advancedMenuVisible = false
+                        },
                     )
+                }
+            }
+        }
+
+        // Fast Favourites selector overlay: OK toggles star without closing or changing background channel.
+        AnimatedVisibility(
+            visible = manageFavouritesVisible && !inPip,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            val favManagerFocus = remember { FocusRequester() }
+            val favListState = rememberLazyListState()
+            val rawNames = settings.playlistMode.value == AppSettings.PlaylistMode.ORIGINAL
+            val initialIndex = remember(allChannels, currentId) {
+                val active = queueId ?: currentId
+                allChannels.indexOfFirst { it.id == active }.coerceAtLeast(0)
+            }
+            LaunchedEffect(Unit) {
+                if (allChannels.isNotEmpty()) {
+                    runCatching { favListState.scrollToItem(initialIndex) }
+                }
+                delay(40)
+                runCatching { favManagerFocus.requestFocus() }
+            }
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.62f)),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Column(
+                    Modifier
+                        .fillMaxHeight()
+                        .width(460.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    Color(0xF2141822),
+                                    Color(0xF50B0E14),
+                                ),
+                            ),
+                        )
+                        .border(1.dp, Color.White.copy(alpha = 0.14f)),
+                ) {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 22.dp, vertical = 18.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "Administrar Favoritos",
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                        )
+                        Text(
+                            text = "${favouriteChannels.size} favorito(s) • ${allChannels.size} canales disponibles",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.65f),
+                        )
+                    }
+
+                    LazyColumn(
+                        state = favListState,
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                    ) {
+                        itemsIndexed(allChannels, key = { _, ch -> ch.id }) { index, ch ->
+                            FavouriteToggleRow(
+                                channel = ch,
+                                displayName = ch.shownName(rawNames),
+                                focusRequester = if (index == initialIndex) favManagerFocus else null,
+                                onToggle = {
+                                    val newFav = !ch.favourite
+                                    scope.launch {
+                                        val group = graph.catalogRepository.variants(ch)
+                                        val ids = group.map { it.id }.ifEmpty { listOf(ch.id) }
+                                        ids.forEach { id ->
+                                            graph.catalogRepository.setChannelFavourite(id, newFav)
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                    }
+
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .background(Color.Black.copy(alpha = 0.85f))
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "OK: Agregar/Quitar de Favoritos  •  Atrás: Volver a la TV",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White.copy(alpha = 0.85f),
+                            textAlign = TextAlign.Center,
+                        )
+                    }
                 }
             }
         }
@@ -1633,9 +1779,75 @@ private fun AdvancedMenuOption(
     }
 }
 
+@Composable
+private fun FavouriteToggleRow(
+    channel: Channel,
+    displayName: String,
+    focusRequester: FocusRequester?,
+    onToggle: () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val bg = if (focused) MaterialTheme.colorScheme.primary else Color.Transparent
+    val fg = if (focused) MaterialTheme.colorScheme.onPrimary else Color.White
+    val starColor = when {
+        channel.favourite -> Color(0xFFFFC107)
+        focused -> MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.75f)
+        else -> Color.White.copy(alpha = 0.42f)
+    }
+
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .padding(horizontal = 12.dp, vertical = 3.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(bg)
+            .onFocusChanged { focused = it.isFocused }
+            .focusable()
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (channel.number != null) {
+            Text(
+                text = channel.number.toString(),
+                style = MaterialTheme.typography.labelLarge,
+                color = fg.copy(alpha = 0.75f),
+                modifier = Modifier.width(38.dp),
+                maxLines = 1,
+            )
+        }
+        if (channel.logoUrl != null) {
+            AsyncImage(
+                model = channel.logoUrl,
+                contentDescription = null,
+                modifier = Modifier.size(30.dp).clip(RoundedCornerShape(6.dp)),
+            )
+            Spacer(Modifier.width(12.dp))
+        }
+        Text(
+            text = displayName,
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = if (focused || channel.favourite) FontWeight.SemiBold else FontWeight.Normal,
+            color = fg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(12.dp))
+        Icon(
+            imageVector = if (channel.favourite) Icons.Filled.Star else Icons.Outlined.StarOutline,
+            contentDescription = if (channel.favourite) "Favorito" else "No favorito",
+            tint = starColor,
+            modifier = Modifier.size(26.dp),
+        )
+    }
+}
+
 /** How long the compact channel banner stays up after a zap (3 seconds). */
 private const val BANNER_TIMEOUT_MILLIS = 3_000L
 private const val OK_LONG_PRESS_MILLIS = 700L
+private const val MENU_CLICK_COOLDOWN_MILLIS = 350L
 
 /** Longer, for the expanded synopsis — it's there to be read, not glanced at. */
 private const val INFO_TIMEOUT_MILLIS = 15_000L
