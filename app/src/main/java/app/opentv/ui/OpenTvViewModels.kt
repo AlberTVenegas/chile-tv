@@ -171,25 +171,21 @@ class SourcesViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
 
-            // Background: the guide. Movies/series are pulled on demand from their own tabs, so
-            // nothing the user hasn't asked for ever blocks the channels they can already watch.
-            runCatching {
-                val summary = StatusBus.during("Building the TV guide…") {
-                    graph.epgRepository.syncAll(now)
-                }
-                _ui.value = _ui.value.copy(
-                    syncMessage = when {
-                        summary.channelsMatched > 0 ->
-                            "Guide ready — matched ${summary.channelsMatched} of " +
-                                "${summary.channelsTotal} channels."
-                        else ->
-                            "Channels ready. No guide data matched yet — add a free guide " +
-                                "under Guide settings."
-                    },
-                )
-                // Book any new series-link airings the fresh guide just revealed.
-                runCatching { graph.recordingEngine.rescanSeriesRules() }
-            }.onFailure { Log.w("OpenTV", "Background VOD/guide load failed", it) }
+            // Only sync EPG in the background when the source explicitly defines an EPG URL.
+            if (!saved.epgUrl.isNullOrBlank()) {
+                runCatching {
+                    val summary = StatusBus.during("Actualizando guía de TV…") {
+                        graph.epgRepository.syncAll(now)
+                    }
+                    _ui.value = _ui.value.copy(
+                        syncMessage = if (summary.channelsMatched > 0) {
+                            "Guía lista (${summary.channelsMatched}/${summary.channelsTotal})."
+                        } else {
+                            "Canales listos."
+                        },
+                    )
+                }.onFailure { Log.w("OpenTV", "Background guide load failed", it) }
+            }
         }
     }
 
@@ -231,26 +227,27 @@ class SourcesViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refreshAll() {
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(syncing = true, syncMessage = "Refreshing…")
+            _ui.value = _ui.value.copy(syncing = true, syncMessage = "Actualizando canales…")
             val now = System.currentTimeMillis()
             var channels = 0
             var problems = 0
-            for (source in graph.sourceRepository.enabled()) {
-                when (val result = graph.catalogRepository.sync(source, now)) {
+            val enabledSources = graph.sourceRepository.enabled()
+            for (source in enabledSources) {
+                when (val result = graph.catalogRepository.syncLive(source, now)) {
                     is CatalogRepository.SyncResult.Success -> channels += result.channelCount
                     is CatalogRepository.SyncResult.Failed -> problems++
                 }
             }
-            val summary = graph.epgRepository.syncAll(now, force = true)
-            problems += summary.feedsFailed
-            runCatching { graph.recordingEngine.rescanSeriesRules() }
+            if (enabledSources.any { !it.epgUrl.isNullOrBlank() }) {
+                val summary = graph.epgRepository.syncAll(now, force = true)
+                problems += summary.feedsFailed
+            }
             _ui.value = _ui.value.copy(
                 syncing = false,
                 syncMessage = if (problems == 0) {
-                    "Refreshed $channels channels, guide matched " +
-                        "${summary.channelsMatched} of ${summary.channelsTotal}."
+                    "Actualizados $channels canales."
                 } else {
-                    "Refreshed $channels channels, $problems problem(s) — see Guide settings."
+                    "Actualizados $channels canales con $problems aviso(s)."
                 },
             )
         }

@@ -42,7 +42,7 @@ class SyncWorker(
         var anyFailed = false
 
         for (source in sources) {
-            when (val result = graph.catalogRepository.sync(source, now)) {
+            when (val result = graph.catalogRepository.syncLive(source, now)) {
                 is CatalogRepository.SyncResult.Success ->
                     Log.i(TAG, "Catalogue for ${source.name}: ${result.channelCount} channels")
                 is CatalogRepository.SyncResult.Failed -> {
@@ -50,24 +50,22 @@ class SyncWorker(
                     Log.w(TAG, "Catalogue for ${source.name} failed: ${result.reason}")
                 }
             }
-
         }
 
         // Live TV hides from a received sync bundle wait here for categories to exist; apply them now.
         migrateLiveHiddenCategories(graph.settings, graph.catalogRepository.liveCategories())
 
-        // Guides sync as one pass across every enabled feed — provider guides, built-in
-        // free sources and user URLs merge into a single guide, then the matcher runs.
-        val summary = graph.epgRepository.syncAll(now)
-        if (summary.feedsFailed > 0) anyFailed = true
-        Log.i(
-            TAG,
-            "Guide: ${summary.programmesWritten} programmes from ${summary.feedsSucceeded} " +
-                "feed(s), ${summary.channelsMatched}/${summary.channelsTotal} channels matched",
-        )
-
-        // Book any newly-revealed series-link airings from this fresh guide.
-        runCatching { graph.recordingEngine.rescanSeriesRules() }
+        // Skip EPG sync in background if no enabled source has an EPG URL configured.
+        val hasConfiguredEpg = sources.any { !it.epgUrl.isNullOrBlank() }
+        if (hasConfiguredEpg) {
+            val summary = graph.epgRepository.syncAll(now)
+            if (summary.feedsFailed > 0) anyFailed = true
+            Log.i(
+                TAG,
+                "Guide: ${summary.programmesWritten} programmes from ${summary.feedsSucceeded} " +
+                    "feed(s), ${summary.channelsMatched}/${summary.channelsTotal} channels matched",
+            )
+        }
 
         // A partial failure is still a retry — but the user keeps everything already on disk.
         return if (anyFailed) Result.retry() else Result.success()

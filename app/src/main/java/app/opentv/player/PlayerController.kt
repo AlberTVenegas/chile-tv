@@ -276,14 +276,17 @@ class PlayerController(
         .setTsExtractorFlags(DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES)
 
     /**
-     * Held so captions can be turned on and off at runtime. Prefer the device language when
-     * captions are on; [setSubtitlesEnabled] flips the text renderer off entirely.
+     * Held so captions can be turned on and off at runtime. Tuned for fast HLS startup and
+     * hardware-capable tracks matching the TV's physical display size on modest TV boxes.
      */
     private val trackSelector = DefaultTrackSelector(context).apply {
         parameters = buildUponParameters()
             .setPreferredTextLanguage(java.util.Locale.getDefault().language)
             .setSelectUndeterminedTextLanguage(true)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !subtitlesEnabled)
+            .setExceedRendererCapabilitiesIfNecessary(false)
+            .setAllowVideoNonSeamlessAdaptiveness(true)
+            .setViewportSizeToPhysicalDisplaySize(context, true)
             .build()
     }
 
@@ -294,29 +297,18 @@ class PlayerController(
     private val decoderPreference: DecoderPreference = AppSettings.get(context).decoderPreference.value
 
     /**
-     * The buffer this player uses.
-     *
-     * The guide preview, the DVR window and a recording still being written keep their own
-     * tuning: each of those is measured for what it does, and a user-chosen buffer would
-     * make the preview hoard memory or the DVR lose the headroom it rides on.
+     * The renderers factory: prioritizes hardware MediaCodec decoding by default for smooth,
+     * low-CPU playback on modest TV boxes, keeping decoder fallback enabled for resilience.
      */
-    private val playbackBuffer =
-        if (preview || dvr || liveRecording) BufferPreset.DEFAULT else bufferPreset
-
-    /**
-     * The renderers factory, and with it the decoder choice.
-     *
-     * Only built when the user asked for the software decoder: the default factory is
-     * ExoPlayer's, and a custom one has to be told to keep the decoder fallback on so a
-     * codec that refuses to start is not the end of the road.
-     */
-    private val renderersFactory: DefaultRenderersFactory? =
+    private val renderersFactory: DefaultRenderersFactory =
         if (decoderPreference == DecoderPreference.SOFTWARE_FIRST) {
             DefaultRenderersFactory(context)
                 .setMediaCodecSelector(SoftwareFirstCodecSelector())
                 .setEnableDecoderFallback(true)
         } else {
-            null
+            DefaultRenderersFactory(context)
+                .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
+                .setEnableDecoderFallback(true)
         }
 
     val player: ExoPlayer = ExoPlayer.Builder(context)
@@ -329,28 +321,29 @@ class PlayerController(
         )
         .setTrackSelector(trackSelector)
         .setLivePlaybackSpeedControl(livePlaybackSpeedControl)
-        .apply { renderersFactory?.let { setRenderersFactory(it) } }
+        .setRenderersFactory(renderersFactory)
         .setLoadControl(
             DefaultLoadControl.Builder()
                 .setBufferDurationsMs(
-                    if (preview) PREVIEW_MIN_BUFFER_MILLIS else playbackBuffer.minBufferMillis,
+                    if (preview) PREVIEW_MIN_BUFFER_MILLIS else MIN_BUFFER_MILLIS,
                     when {
                         preview -> PREVIEW_MAX_BUFFER_MILLIS
                         dvr -> DVR_MAX_BUFFER_MILLIS
                         liveRecording -> LIVE_REC_MAX_BUFFER_MILLIS
-                        else -> playbackBuffer.maxBufferMillis
+                        else -> MAX_BUFFER_MILLIS
                     },
                     when {
                         preview -> PREVIEW_BUFFER_FOR_PLAYBACK_MILLIS
                         liveRecording -> LIVE_REC_BUFFER_FOR_PLAYBACK_MILLIS
-                        else -> playbackBuffer.playbackBufferMillis
+                        else -> BUFFER_FOR_PLAYBACK_MILLIS
                     },
                     when {
                         preview -> PREVIEW_BUFFER_AFTER_REBUFFER_MILLIS
                         liveRecording -> LIVE_REC_BUFFER_AFTER_REBUFFER_MILLIS
-                        else -> playbackBuffer.rebufferMillis
+                        else -> BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MILLIS
                     },
                 )
+                .setPrioritizeTimeOverSizeThresholds(true)
                 // Retain the last few minutes so pause/rewind of live TV has something to seek into.
                 .apply { if (dvr) setBackBuffer(DVR_BACK_BUFFER_MILLIS, true) }
                 .build(),
@@ -747,13 +740,12 @@ class PlayerController(
         const val LIVE_TARGET_PREFERENCES = "adaptive_live_targets_v1"
 
         /**
-         * Larger than ExoPlayer's defaults. IPTV sources are much twitchier than a CDN, and a
-         * deeper buffer is the difference between a momentary hiccup and a visible stall.
+         * Tuned for fast channel zapping and low RAM usage on modest Android TV boxes.
          */
-        const val MIN_BUFFER_MILLIS = 15_000
-        const val MAX_BUFFER_MILLIS = 60_000
-        const val BUFFER_FOR_PLAYBACK_MILLIS = 2_500
-        const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MILLIS = 5_000
+        const val MIN_BUFFER_MILLIS = 5_000
+        const val MAX_BUFFER_MILLIS = 20_000
+        const val BUFFER_FOR_PLAYBACK_MILLIS = 1_000
+        const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MILLIS = 2_000
 
         // DVR mode (pause & rewind live TV): keep a couple of minutes behind the live edge to seek
         // into, and let the forward buffer grow to match so a pause of up to a couple of minutes

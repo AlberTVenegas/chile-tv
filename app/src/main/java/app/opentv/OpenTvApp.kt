@@ -38,13 +38,13 @@ class OpenTvApp : Application(), ImageLoaderFactory {
         ImageLoader.Builder(this)
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(0.25)
+                    .maxSizePercent(0.15)
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(cacheDir.resolve("image_cache"))
-                    .maxSizeBytes(256L * 1024 * 1024)
+                    .maxSizeBytes(64L * 1024 * 1024)
                     .build()
             }
             .crossfade(false)
@@ -60,7 +60,6 @@ class OpenTvApp : Application(), ImageLoaderFactory {
         super.onCreate()
         val graph = ServiceLocator.get(this)
         SyncWorker.schedule(this)
-        runCatching { app.opentv.data.work.OptimiseWorker.syncNightly(this) }
 
         // Live TV categories hidden from Settings → Categories used to live in their own list. Move them
         // into the one switched-off set the rail, the channel managers and the sync share. Runs once: the
@@ -71,43 +70,6 @@ class OpenTvApp : Application(), ImageLoaderFactory {
             }
         }
 
-        // When the normaliser has moved on since the catalogue was last processed, re-clean
-        // the stored channels and re-run the guide matcher — locally, no re-download. This
-        // is why a name-cleanup fix shows up on the next launch rather than the next 6-hour
-        // sync, and it costs nothing when the version has not changed.
-        // Cold-start reconciliation: a recording still marked "in progress" that no capture owns is
-        // an orphan from a killed capture, and while it stays that way the guide keeps its preview
-        // off and asks to "stop recording" before every live channel. Close it here, on every
-        // process start — NOT when the Recordings screen opens. A capture that a due alarm starts
-        // in this same process is claimed by the service first, so it is never mistaken for one.
-        appScope.launch { runCatching { graph.recordingEngine.reconcileOrphans() } }
-
-        // Re-arm scheduled recordings on every launch, for the same reason as the reminders below:
-        // a force-stop or app update drops their exact alarms and only a reboot is covered by the
-        // boot receiver. Re-setting the same alarm is idempotent, so this quietly keeps bookings alive.
-        appScope.launch { runCatching { graph.recordingEngine.rearmScheduled() } }
-
-        // Re-arm programme reminders on every launch. Alarms are lost on a force-stop or app
-        // update (not just a reboot, which the boot receiver already covers), and re-setting an
-        // exact alarm for the same reminder is idempotent — so this quietly keeps bells alive.
-        appScope.launch {
-            runCatching {
-                val now = System.currentTimeMillis()
-                graph.reminderRepository.deleteEndedBefore(now)
-                graph.reminderRepository.upcoming(now).forEach {
-                    app.opentv.reminders.ReminderScheduler.set(this@OpenTvApp, it.id, it.startUtcMillis)
-                }
-            }
-        }
-
-        // Free, server-less "cloud" sync through the user's own NAS, if they've opted in. Writes
-        // this device's bundle to the shared folder and merges in every other device's — favourites,
-        // watch history and NAS recordings. Fire-and-forget and fully guarded: a blank or unreachable
-        // NAS returns a result rather than throwing, so a bad launch never costs the user anything.
-        if (graph.settings.nasAutoSync.value) {
-            appScope.launch { runCatching { app.opentv.sync.NasSync(graph).sync() } }
-        }
-
         appScope.launch {
             val prefs = getSharedPreferences("opentv", MODE_PRIVATE)
             val seen = prefs.getInt("normalizer_version", 0)
@@ -115,11 +77,12 @@ class OpenTvApp : Application(), ImageLoaderFactory {
                 graph.catalogRepository.renormalizeAll()
                 prefs.edit().putInt("normalizer_version", CatalogRepository.NORMALIZER_VERSION).apply()
             }
-            // Runs on every launch. It is cheap when nothing is stale (feeds within their
-            // refresh window are skipped), but it is what makes the free regional guide turn
-            // itself on and download the first time — without waiting for the user to find
-            // the refresh button. ensureFeeds + auto-enable-by-region + matcher all live here.
-            graph.epgRepository.syncAll(System.currentTimeMillis(), force = false)
+            // Only sync EPG in the background when at least one enabled source explicitly configures
+            // an EPG URL — avoids wasting RAM and CPU downloading huge XMLTV feeds on modest TV boxes.
+            val hasConfiguredEpg = graph.sourceRepository.enabled().any { !it.epgUrl.isNullOrBlank() }
+            if (hasConfiguredEpg) {
+                graph.epgRepository.syncAll(System.currentTimeMillis(), force = false)
+            }
         }
     }
 }
